@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Hack Rooms</title>
+<style>
+:root{--bg:#1c1847;--panel:#2a2569;--line:#4640a3;--ink:#f0edff;--dim:#a9a3dd;--accent:#ffc83d;--ok:#5de0a5;--bad:#ff7b8a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Trebuchet MS",system-ui,sans-serif;
+  padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom)}
+main{max-width:560px;margin:0 auto;padding:24px 0}
+h1{font-size:2rem;margin:0 0 4px;letter-spacing:-.5px}
+p.sub{margin:0 0 24px;color:var(--dim)}
+section{background:var(--panel);border:2px solid var(--line);border-radius:18px;padding:18px;margin-bottom:16px}
+h2{font-size:1.05rem;margin:0 0 12px}
+label{display:block;font-size:.9rem;color:var(--dim);margin:12px 0 4px}
+input[type=text]{width:100%;padding:12px;border-radius:10px;border:2px solid var(--line);background:var(--bg);color:var(--ink);font:inherit}
+input[type=file]{width:100%;color:var(--dim)}
+button{font:inherit;font-weight:700;padding:12px 16px;border:0;border-radius:12px;background:var(--accent);color:#2a1d00;cursor:pointer}
+button.alt{background:transparent;color:var(--ink);border:2px solid var(--line)}
+button:focus-visible,input:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.row>*{flex:1}
+.code{font-size:2.2rem;font-weight:800;letter-spacing:6px;color:var(--accent);margin:4px 0}
+ul{list-style:none;margin:0;padding:0}
+li{padding:8px 0;border-bottom:1px solid var(--line)}
+li:last-child{border:0}
+#chat{height:130px;overflow:auto;background:var(--bg);border-radius:10px;padding:8px;font-size:.9rem;margin-bottom:8px}
+#msg{color:var(--dim);min-height:1.4em;margin-top:10px}
+#game{width:100%;height:calc(100vh - 80px);min-height:320px;border-radius:14px;overflow:hidden}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <h1>Hack Rooms</h1>
+  <p class="sub">Crie uma sala, chame até 7 amigos e jogue com a sua ROM ou hack.</p>
+
+  <!-- 1. LOBBY: criar ou entrar numa sala -->
+  <div id="lobby">
+    <section>
+      <label for="nome">Seu nome</label>
+      <input id="nome" type="text" maxlength="16" placeholder="Ex.: Ash" autocomplete="off">
+      <div class="row">
+        <button id="criar">Criar sala</button>
+      </div>
+    </section>
+    <section>
+      <h2>Entrar numa sala</h2>
+      <input id="codigo" type="text" maxlength="5" placeholder="Código de 5 letras" autocomplete="off">
+      <div class="row"><button id="entrar" class="alt">Entrar na sala</button></div>
+    </section>
+  </div>
+
+  <!-- 2. SALA: jogadores, ROM, patch e chat -->
+  <div id="room" hidden>
+    <section>
+      <h2>Código da sala</h2>
+      <div class="code" id="roomCode"></div>
+      <button id="copiar" class="alt">Copiar código</button>
+    </section>
+    <section>
+      <h2>Jogadores (<span id="qtd">1</span>/8)</h2>
+      <ul id="players"></ul>
+    </section>
+    <section>
+      <h2>Seu jogo</h2>
+      <label for="romFile">ROM (.gba .gb .gbc .nds .nes .sfc .md .z64)</label>
+      <input id="romFile" type="file">
+      <label for="patchFile">Patch do hack, se tiver (.ips ou .bps)</label>
+      <input id="patchFile" type="file" accept=".ips,.bps">
+      <div id="msg"></div>
+      <div class="row"><button id="go"></button></div>
+    </section>
+    <section>
+      <h2>Chat</h2>
+      <div id="chat"></div>
+      <input id="chatIn" type="text" maxlength="200" placeholder="Escreva e aperte Enter" autocomplete="off">
+    </section>
+  </div>
+
+  <!-- 3. JOGO -->
+  <div id="gameView" hidden><div id="game"></div></div>
+</main>
+
+<!-- PeerJS: liga os jogadores direto, sem servidor próprio -->
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const MAX = 8;
+const CORES = {gba:'gba',gb:'gb',gbc:'gb',nes:'nes',sfc:'snes',smc:'snes',nds:'nds',md:'segaMD',gen:'segaMD',z64:'n64',n64:'n64'};
+let peer, hostConn, conns = [], isHost = false, nome = '', players = [], rom = null, patch = null, started = false;
+
+const mostrar = id => { $('#lobby').hidden = id!=='lobby'; $('#room').hidden = id!=='room'; $('#gameView').hidden = id!=='gameView'; };
+const aviso = t => { $('#msg').textContent = t; };
+
+/* ---------- PATCHES (hacks) ---------- */
+function aplicarPatch(romBytes, p){
+  const tag = String.fromCharCode(...p.slice(0,5));
+  if (tag === 'PATCH') return ips(romBytes, p);
+  if (tag.slice(0,4) === 'BPS1') return bps(romBytes, p);
+  throw new Error('Formato de patch não suportado. Use .ips ou .bps.');
+}
+function ips(rom, p){
+  let out = new Uint8Array(rom), i = 5;
+  while (i < p.length){
+    if (String.fromCharCode(p[i],p[i+1],p[i+2]) === 'EOF') break;
+    const off = (p[i]<<16)|(p[i+1]<<8)|p[i+2]; i += 3;
+    let len = (p[i]<<8)|p[i+1]; i += 2;
+    let rle = len === 0, val = 0;
+    if (rle){ len = (p[i]<<8)|p[i+1]; val = p[i+2]; i += 3; }
+    if (off+len > out.length){ const n = new Uint8Array(off+len); n.set(out); out = n; }
+    if (rle) out.fill(val, off, off+len);
+    else { out.set(p.subarray(i, i+len), off); i += len; }
+  }
+  return out;
+}
+function bps(src, p){
+  let i = 4;
+  const num = () => { let d = 0, s = 1, x;
+    for(;;){ x = p[i++]; d += (x & 0x7f) * s; if (x & 0x80) break; s *= 128; d += s; } return d; };
+  num(); const tam = num(); i += num();            // tamanho origem, destino, metadados
+  const out = new Uint8Array(tam), fim = p.length - 12;
+  let o = 0, sr = 0, tr = 0;
+  while (i < fim){
+    const d = num(), cmd = d & 3, len = (d >> 2) + 1;
+    if (cmd === 0) for (let k=0;k<len;k++){ out[o] = src[o]; o++; }
+    else if (cmd === 1) for (let k=0;k<len;k++) out[o++] = p[i++];
+    else { const r = num(); const delta = (r & 1 ? -1 : 1) * (r >> 1);
+      if (cmd === 2){ sr += delta; for (let k=0;k<len;k++) out[o++] = src[sr++]; }
+      else { tr += delta; for (let k=0;k<len;k++) out[o++] = out[tr++]; } }
+  }
+  return out;
+}
+
+/* ---------- ARQUIVOS ---------- */
+const ler = f => f.arrayBuffer().then(b => new Uint8Array(b));
+$('#romFile').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  const ext = f.name.split('.').pop().toLowerCase();
+  if (!CORES[ext]) { rom = null; return aviso('Tipo de arquivo não suportado: .' + ext); }
+  rom = { bytes: await ler(f), core: CORES[ext] };
+  aviso('ROM pronta: ' + f.name);
+};
+$('#patchFile').onchange = async e => {
+  const f = e.target.files[0]; patch = f ? await ler(f) : null;
+  if (f) aviso('Patch pronto: ' + f.name);
+};
+
+/* ---------- REDE (sala) ---------- */
+const enviar = m => { isHost ? conns.forEach(c => c.send(m)) : hostConn && hostConn.send(m); };
+
+function lidar(m){                       // mensagens que todos recebem
+  if (m.t === 'players'){ players = m.list; desenharJogadores(); }
+  else if (m.t === 'chat') chat(m.from, m.text);
+  else if (m.t === 'full'){ alert('Sala cheia (máximo 8).'); location.reload(); }
+  else if (m.t === 'start'){ started = true; if (!isHost){ $('#go').hidden = false; $('#go').textContent = 'Entrar no jogo'; aviso('O host iniciou! Escolha sua ROM e toque em "Entrar no jogo".'); } }
+  else if (m.t === 'link' && window.onLinkData) window.onLinkData(m.d);   // GANCHO do link cable
+}
+function aoHostReceber(c, m){            // só o host roda isto
+  if (m.t === 'hello'){ players.push({ id: c.peer, name: String(m.name).slice(0,16) }); difundirJogadores(); }
+  else if (m.t === 'chat'){ const p = players.find(x => x.id === c.peer); const msg = { t:'chat', from: p ? p.name : '?', text: String(m.text).slice(0,200) }; conns.forEach(x => x.send(msg)); lidar(msg); }
+  else if (m.t === 'link'){ conns.filter(x => x !== c).forEach(x => x.send(m)); lidar(m); }
+}
+function difundirJogadores(){ const m = { t:'players', list: players }; conns.forEach(c => c.send(m)); lidar(m); }
+
+function desenharJogadores(){
+  $('#qtd').textContent = players.length;
+  $('#players').innerHTML = '';
+  players.forEach((p, i) => { const li = document.createElement('li'); li.textContent = p.name + (i === 0 ? ' (host)' : ''); $('#players').appendChild(li); });
+}
+function chat(de, texto){
+  const d = document.createElement('div'); d.textContent = de + ': ' + texto;
+  $('#chat').appendChild(d); $('#chat').scrollTop = 1e9;
+}
+$('#chatIn').onkeydown = e => {
+  if (e.key !== 'Enter' || !e.target.value.trim()) return;
+  const text = e.target.value.trim(); e.target.value = '';
+  if (isHost){ const m = { t:'chat', from: nome, text }; conns.forEach(c => c.send(m)); lidar(m); }
+  else hostConn.send({ t:'chat', text });
+};
+
+function pegarNome(){ nome = $('#nome').value.trim(); if (!nome) { alert('Digite seu nome.'); return false; } return true; }
+function entrarNaSala(codigo){
+  $('#roomCode').textContent = codigo; mostrar('room');
+  $('#go').hidden = !isHost; if (isHost) $('#go').textContent = 'Iniciar para todos';
+}
+
+$('#criar').onclick = () => {
+  if (!pegarNome()) return;
+  const letras = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const codigo = Array.from({length:5}, () => letras[Math.random()*letras.length|0]).join('');
+  peer = new Peer('hackroom-' + codigo);
+  peer.on('open', () => { isHost = true; players = [{ id: peer.id, name: nome }]; desenharJogadores(); entrarNaSala(codigo); });
+  peer.on('connection', c => {
+    if (conns.length >= MAX - 1){ c.on('open', () => { c.send({ t:'full' }); setTimeout(() => c.close(), 300); }); return; }
+    c.on('open', () => conns.push(c));
+    c.on('data', m => aoHostReceber(c, m));
+    c.on('close', () => { conns = conns.filter(x => x !== c); players = players.filter(p => p.id !== c.peer); difundirJogadores(); });
+  });
+  peer.on('error', e => alert('Erro ao criar a sala: ' + e.type));
+};
+
+$('#entrar').onclick = () => {
+  if (!pegarNome()) return;
+  const codigo = $('#codigo').value.trim().toUpperCase();
+  if (codigo.length !== 5) return alert('O código tem 5 letras.');
+  peer = new Peer();
+  peer.on('open', () => {
+    hostConn = peer.connect('hackroom-' + codigo, { reliable: true });
+    hostConn.on('open', () => { hostConn.send({ t:'hello', name: nome }); entrarNaSala(codigo); });
+    hostConn.on('data', lidar);
+    hostConn.on('close', () => { alert('A sala foi encerrada.'); location.reload(); });
+  });
+  peer.on('error', e => alert(e.type === 'peer-unavailable' ? 'Sala não encontrada.' : 'Erro: ' + e.type));
+};
+$('#copiar').onclick = () => navigator.clipboard && navigator.clipboard.writeText($('#roomCode').textContent);
+
+/* ---------- EMULADOR (EmulatorJS) ---------- */
+$('#go').onclick = () => { if (isHost && !started){ started = true; enviar({ t:'start' }); } iniciarJogo(); };
+function iniciarJogo(){
+  if (!rom) return aviso('Escolha sua ROM antes de começar.');
+  let bytes = rom.bytes;
+  try { if (patch) bytes = aplicarPatch(bytes, patch); }
+  catch (e) { return aviso(e.message); }
+  mostrar('gameView');
+  window.EJS_player = '#game';
+  window.EJS_core = rom.core;
+  window.EJS_gameUrl = URL.createObjectURL(new Blob([bytes]));
+  window.EJS_pathtodata = 'https://cdn.emulatorjs.org/stable/data/';
+  window.EJS_startOnLoaded = true;
+  const s = document.createElement('script');
+  s.src = 'https://cdn.emulatorjs.org/stable/data/loader.js';
+  document.body.appendChild(s);
+}
+
+/* GANCHO DO LINK CABLE (próximo passo):
+   enviar(...) manda dados para todos da sala:  enviar({ t:'link', d: dados })
+   window.onLinkData = dados => { ... }  recebe os dados dos outros jogadores.
+   É aqui que a emulação do cabo link entre os emuladores será ligada. */
+</script>
+</body>
+</html>
